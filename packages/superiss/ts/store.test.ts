@@ -258,9 +258,15 @@ async function readLine(socket: Socket): Promise<Obj> {
   });
 }
 
+function socketFixtureIdentity(db: string) {
+  const store = new StoreDatabase(db);
+  try { return store.get("SELECT v FROM kv WHERE k='project_id'")?.v; }
+  finally { store.close(); }
+}
+
 test('incompatible daemon contracts are rejected before mutation on the same connection', async () => {
   const root = mkdtempSync(join(tmpdir(), 'sis-ts-identity-')), db = join(root, 'project.db'), sock = join(root, 'daemon.sock');
-  writeFileSync(db, '');
+  const project_id = socketFixtureIdentity(db), original = readFileSync(db);
   try {
     for (const [protocol, receipts, version, expected] of [[1, true, '1.6.2', 'reject'], [2, false, '1.6.2', 'reject'], [2, true, '0.9.0', 'reject'], [2, true, '1.0.0', 'reject'], [2, true, '1.1.0', 'reject'], [2, true, '1.2.0', 'reject'], [2, true, '1.3.0', 'reject'], [2, true, '1.4.0', 'reject'], [2, true, '1.5.0', 'reject'], [2, true, '1.5.1', 'reject'], [2, true, undefined, 'reject'], [2, true, '1.6.2', 'accept'], [2, true, '1.6.2', 'uncertain'], [2, true, '1.5.1', 'accept-compatible'], [2, true, '1.5.1', 'reject-missing-op']] as const) {
       const expectedOps = expected === 'accept-compatible' ? ['create'] : expected === 'reject-missing-op' ? ['ready'] : undefined;
@@ -273,7 +279,7 @@ test('incompatible daemon contracts are rejected before mutation on the same con
             const req = object(JSON.parse(data.slice(0, end))); data = data.slice(end + 1); commands.push(String(req.cmd));
             if (req.cmd === 'context') {
               identified = true;
-              socket.write(JSON.stringify({ ok: true, data: { db_path: realpathSync(db), project_id: 'fixture-project', capabilities: { protocol, proof_receipts: receipts, version, ...(version === '1.5.1' && receipts && protocol === 2 && expectedOps ? { operations: expectedOps } : {}) } } }) + '\n');
+              socket.write(JSON.stringify({ ok: true, data: { db_path: realpathSync(db), project_id, capabilities: { protocol, proof_receipts: receipts, version, ...(version === '1.5.1' && receipts && protocol === 2 && expectedOps ? { operations: expectedOps } : {}) } } }) + '\n');
             } else if (expected === 'uncertain') socket.destroy();
             else socket.write(JSON.stringify({ ok: identified, data: { id: 'created' } }) + '\n');
           }
@@ -292,7 +298,7 @@ test('incompatible daemon contracts are rejected before mutation on the same con
           assert.deepEqual(commands, ['context'], 'no mutation may reach an incompatible daemon');
           const mcp = await runMcpCreate(db, sock);
           assert.equal(object(mcp.result).isError, true);
-          assert.equal(lstatSync(db).size, 0, 'socket-backed MCP must not initialize the local database');
+          assert.deepEqual(readFileSync(db), original, 'socket-backed MCP must not modify the local database');
           assert.deepEqual(commands, ['context', 'context']);
         } else {
           assert.notEqual(result.code, 0);
@@ -310,7 +316,7 @@ test('incompatible daemon contracts are rejected before mutation on the same con
 
 test('CLI watch --follow streams successive batches and requires a daemon', async () => {
   const root = mkdtempSync(join(tmpdir(), 'sis-ts-follow-')), db = join(root, 'project.db'), sock = join(root, 'daemon.sock');
-  writeFileSync(db, '');
+  const project_id = socketFixtureIdentity(db), original = readFileSync(db);
   const server = createServer(socket => {
     let data = '';
     socket.on('error', () => socket.destroy());
@@ -318,7 +324,7 @@ test('CLI watch --follow streams successive batches and requires a daemon', asyn
       data += chunk.toString(); let end: number;
       while ((end = data.indexOf('\n')) >= 0) {
         const req = object(JSON.parse(data.slice(0, end))); data = data.slice(end + 1);
-        if (req.cmd === 'context') socket.write(JSON.stringify({ ok: true, data: { db_path: realpathSync(db), capabilities: { protocol: 2, proof_receipts: true, version: '1.6.2' } } }) + '\n');
+        if (req.cmd === 'context') socket.write(JSON.stringify({ ok: true, data: { db_path: realpathSync(db), project_id, capabilities: { protocol: 2, proof_receipts: true, version: '1.6.2' } } }) + '\n');
         else if (req.cmd === 'watch' && object(req.args).follow === true) socket.end([
           JSON.stringify({ ok: true, data: { events: [] }, more: true }),
           JSON.stringify({ ok: true, data: { events: [{ seq: 7 }] }, more: true }),
@@ -340,7 +346,7 @@ test('CLI watch --follow streams successive batches and requires a daemon', asyn
   try {
     const direct = await runCli(db, sock, 'watch', {}, ['--follow'], { SIS_DIRECT: '1' });
     assert.notEqual(direct.code, 0, 'a streaming watch cannot silently fall back to direct dispatch');
-    assert.equal(lstatSync(db).size, 0);
+    assert.deepEqual(readFileSync(db), original);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -539,4 +545,79 @@ test('socket limits idle clients without interrupting long watch or run requests
     daemon.kill('SIGTERM'); await exited;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('two real stores reject a foreign project before CLI or session dispatch', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sis-bind-')));
+  const left = join(root, 'a.db'), right = join(root, 'b.db'), sock = join(root, 'b.sock');
+  const a = new Engine(left), b = new Engine(right);
+  const { SuperissSocketClient } = await import('./socket-client.ts');
+  const { createInterface } = await import('node:readline');
+  const client = new SuperissSocketClient(sock, left);
+  const update = { id: 'shared', set: { title: 'authorized' } };
+  let advertised = right, writes = 0;
+  const server = createServer(socket => {
+    createInterface({ input: socket }).on('line', async line => {
+      const req = object(JSON.parse(line));
+      if (req.cmd === 'update') writes++;
+      const data = object(await b.dispatch(String(req.cmd), req.args));
+      if (req.cmd === 'context') data.db_path = advertised;
+      socket.write(JSON.stringify({ ok: true, request_id: req.request_id, data }) + '\n');
+    });
+  });
+  try {
+    for (const e of [a, b]) await e.dispatch('create', { id: 'shared', title: 'original' });
+    assert.notEqual(object(await a.dispatch('context')).project_id, object(await b.dispatch('context')).project_id);
+    await new Promise<void>((ready, reject) => { server.once('error', reject); server.listen(sock, ready); });
+    chmodSync(sock, 0o600);
+    const empty = join(root, 'empty.db');
+    writeFileSync(empty, '');
+    advertised = empty;
+    assert.equal(object((await runMcpCreate(empty, sock)).result).isError, true);
+    assert.equal(lstatSync(empty).size, 0, 'MCP must not initialize an empty database');
+    const before = [a, b].map(e => e.events());
+    // First a wrong path, then a stale daemon still advertising the selected path.
+    for (advertised of [right, left]) {
+      const result = await runCli(left, sock, 'update', update);
+      assert.notEqual(result.code, 0, 'foreign CLI write succeeded');
+      assert.equal(object(JSON.parse(result.err).error).code, 'project_binding_mismatch');
+      await assert.rejects(client.request({ cmd: 'update', args: update }), { code: 'project_binding_mismatch' });
+      assert.equal(writes, 0);
+      assert.deepEqual([a, b].map(e => e.events()), before);
+      assert.deepEqual([a, b].map(e => e.issue('shared').title), ['original', 'original']);
+    }
+    advertised = right;
+    const result = await runCli(right, sock, 'update', update);
+    assert.equal(result.code, 0, result.err);
+    assert.equal(writes, 1);
+    assert.deepEqual([a, b].map(e => e.issue('shared').title), ['original', 'authorized']);
+  } finally {
+    client.close(); server.close(); a.db.close(); b.db.close();
+  }
+});
+
+test('two real stores workflow rejects a previous epoch and a changed proof source', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sis-fence-')));
+  const e = new Engine(join(root, 'tasks.db')), source = join(root, 'source');
+  const task = { id: 'shared', actor: 'worker', cwd: root };
+  try {
+    writeFileSync(source, 'one');
+    await e.dispatch('create', { id: task.id, title: 'original', allowed_paths: ['source'], oracle_cmd: 'test -s source' });
+    const old = { ...task, epoch: object(await e.dispatch('claim', task)).epoch };
+    await e.dispatch('unclaim', old);
+    const live = { ...task, epoch: object(await e.dispatch('claim', task)).epoch };
+    assert.ok(Number(live.epoch) > Number(old.epoch));
+    await assert.rejects(e.dispatch('update', { ...old, set: { title: 'stale' } }), { code: 'stale_fence' });
+    assert.equal(e.issue(task.id).title, 'original');
+    const proof = object(await e.dispatch('verify', live));
+    assert.equal(proof.passed, true);
+    writeFileSync(source, 'two');
+    await assert.rejects(e.dispatch('close', { ...live, proof_id: proof.proof_id }), { code: 'stale_proof' });
+    assert.notEqual(e.issue(task.id).status, 'closed');
+    const fresh = object(await e.dispatch('verify', live));
+    assert.equal(fresh.passed, true);
+    assert.notEqual(fresh.source_hash, proof.source_hash);
+    await e.dispatch('close', { ...live, proof_id: fresh.proof_id });
+    assert.equal(e.issue(task.id).status, 'closed');
+  } finally { e.db.close(); }
 });

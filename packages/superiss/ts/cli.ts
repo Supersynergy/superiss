@@ -11,7 +11,7 @@ import { array, canonical, decode, digest, fail, git, object, required, runtimeC
 import { startHttp } from './http.ts';
 import { collectChanges } from './git.ts';
 import { setTimeout as delay } from 'node:timers/promises';
-import { SuperissSocketClient } from './socket-client.ts';
+import { matchesProject, SuperissSocketClient } from './socket-client.ts';
 import { runSession, writeSessionFrame } from './session.ts';
 
 interface Options { cmd: string; payload: string[]; db?: string; sock?: string; actor?: string; idem?: string; run_id?: string; headers: boolean; tools: string[] }
@@ -127,9 +127,7 @@ async function socketCall(path: string, db: string, req: Obj, onFrame?: (frame: 
           continue;
         }
         const info = object(reply.data), caps = object(info.capabilities);
-        let sameDb = false;
-        try { sameDb = typeof info.db_path === 'string' && realpathSync(info.db_path) === realpathSync(db); } catch { /* A missing or inaccessible database is not trusted. */ }
-        if (reply.ok !== true || !sameDb || caps.protocol !== 2 || caps.proof_receipts !== true || bytes.length) return done(new SisError('project_binding_mismatch','socket identity mismatch: project, protocol 2 and proof receipts required'));
+        if (reply.ok !== true || !matchesProject(db, info) || caps.protocol !== 2 || caps.proof_receipts !== true || bytes.length) return done(new SisError('project_binding_mismatch','socket identity mismatch: project, protocol 2 and proof receipts required'));
         if (!runtimeCompatible(caps,VERSION,text(req.cmd))) return done(new SisError('runtime_version_mismatch',`Expected Superiss ${VERSION} or a same-major daemon >= floor offering ${text(req.cmd)}, found ${String(caps.version ?? 'unknown')}; upgrade the owned daemon explicitly; no direct retry`));
         if (req.cmd === 'context') return done(undefined,reply);
         identity = false; socket.setTimeout(onFrame ? 0 : requestTimeout(req)); socket.write(canonical(req)+'\n');

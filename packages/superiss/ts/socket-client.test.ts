@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Socket } from 'node:net';
 import { createInterface } from 'node:readline';
+import { StoreDatabase } from './store.ts';
 import { VERSION } from '../runtime.ts';
 import { SuperissSocketClient } from './socket-client.ts';
 import { type Obj } from './util.ts';
 
 async function fixture(respond?: (req: Obj, socket: Socket, connection: number) => boolean) {
   const root = mkdtempSync(join(tmpdir(), 'sis-socket-client-')), db = join(root, 'tasks.db'), sock = join(root, 'server.sock');
-  writeFileSync(db, '');
+  const store = new StoreDatabase(db);
+  const project_id = store.get("SELECT v FROM kv WHERE k='project_id'")?.v;
+  store.close();
   const sockets = new Set<Socket>(), received: Obj[] = [];
   let connections = 0;
   const server = createServer(socket => {
@@ -20,13 +23,13 @@ async function fixture(respond?: (req: Obj, socket: Socket, connection: number) 
     createInterface({ input: socket }).on('line', line => {
       const req = JSON.parse(line) as Obj; received.push(req);
       if (respond?.(req, socket, connection)) return;
-      const data = req.cmd === 'context' ? { db_path: db, project_id: 'project-one', capabilities: { protocol: 2, proof_receipts: true, version: VERSION } } : { command: req.cmd, args: req.args ?? {} };
+      const data = req.cmd === 'context' ? { db_path: db, project_id, capabilities: { protocol: 2, proof_receipts: true, version: VERSION } } : { command: req.cmd, args: req.args ?? {} };
       socket.write(JSON.stringify({ id: req.id ?? null, ok: true, data, ...(req.request_id ? { request_id: req.request_id } : {}) }) + '\n');
     });
   });
   await new Promise<void>(resolve => server.listen(sock, resolve)); chmodSync(sock, 0o600);
   return {
-    db, sock, received, connections: () => connections,
+    db, sock, project_id, received, connections: () => connections,
     close: async () => {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>(resolve => server.close(() => resolve()));
@@ -60,7 +63,7 @@ test('socket client rejects wrong database, protocol, runtime and unsafe socket 
   for (const kind of ['database', 'protocol', 'runtime', 'permissions']) {
     const f = await fixture((req, socket) => {
       if (req.cmd !== 'context' || kind === 'permissions') return false;
-      socket.write(JSON.stringify({ ok: true, data: { db_path: kind === 'database' ? '/missing-database' : f.db, project_id: 'project-one',
+      socket.write(JSON.stringify({ ok: true, data: { db_path: kind === 'database' ? '/missing-database' : f.db, project_id: f.project_id,
         capabilities: { protocol: kind === 'protocol' ? 1 : 2, proof_receipts: true, version: kind === 'runtime' ? '0.0.0' : VERSION } } }) + '\n');
       return true;
     });
@@ -100,6 +103,40 @@ test('lost acknowledgement is never replayed; later calls reconnect and revalida
     await assert.rejects(bound.request({ cmd: 'stats', args: {} }), hasCode('project_binding_mismatch'));
     assert.equal(changed.received.filter(req => req.cmd === 'stats').length, 0);
   } finally { bound.close(); await changed.close(); }
+});
+
+test('socket client stops before redispatch when the open database path is replaced', async () => {
+  const f = await fixture(req => req.cmd === 'hold');
+  const client = new SuperissSocketClient(f.sock, f.db);
+  try {
+    assert.equal((await client.request({ cmd: 'stats' })).ok, true);
+    const previous = assert.rejects(client.request({ cmd: 'hold' }), hasCode('transport_uncertain'));
+    assert.equal((await client.request({ cmd: 'stats' })).ok, true);
+    const next = f.db + '.next';
+    const replacement = new StoreDatabase(next);
+    try { assert.notEqual(replacement.get("SELECT v FROM kv WHERE k='project_id'")?.v, f.project_id); }
+    finally { replacement.close(); }
+    renameSync(next, f.db);
+    await assert.rejects(client.request({ cmd: 'update', args: { id: 'existing' } }), hasCode('project_binding_mismatch'));
+    await previous;
+    assert.deepEqual(f.received.map(req => req.cmd), ['context', 'stats', 'hold', 'stats']);
+    assert.equal(f.connections(), 1);
+  } finally { client.close(); await f.close(); }
+});
+
+test('socket client accepts ordinary commits but not a changed project ID in the same store', async () => {
+  const f = await fixture();
+  const client = new SuperissSocketClient(f.sock, f.db);
+  const local = new StoreDatabase(f.db);
+  try {
+    assert.equal((await client.request({ cmd: 'stats' })).ok, true);
+    local.run("INSERT INTO kv(k,v) VALUES('fixture_note','saved')");
+    assert.equal((await client.request({ cmd: 'stats' })).ok, true);
+    local.run("UPDATE kv SET v='other-project' WHERE k='project_id'");
+    await assert.rejects(client.request({ cmd: 'update' }), hasCode('project_binding_mismatch'));
+    assert.deepEqual(f.received.map(req => req.cmd), ['context', 'stats', 'stats']);
+    assert.equal(f.connections(), 1);
+  } finally { client.close(); local.close(); await f.close(); }
 });
 
 test('pending limits, request bounds, deadlines and aborts settle without retry or server cancellation', async () => {

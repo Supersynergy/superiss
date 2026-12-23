@@ -1,9 +1,40 @@
+import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { resolve } from 'node:path';
 import { VERSION } from '../runtime.ts';
 import { canonical, object, runtimeCompatible, SisError, type Obj } from './util.ts';
+
+// A daemon can retain an old store after a rename. Pin the selected file and
+// re-read the ID from SQLite, including WAL changes, only when sending work.
+function bindProject(db: string, info: Obj) {
+  const id = info.project_id, caps = object(info.capabilities);
+  if (typeof id !== 'string' || !id.trim() || (caps.project_id !== undefined && caps.project_id !== id)) return;
+  let local: DatabaseSync | undefined;
+  try {
+    if (typeof info.db_path !== 'string' || realpathSync(info.db_path) !== realpathSync(db)) return;
+    const file = statSync(db, { bigint: true });
+    if (!file.isFile()) return;
+    local = new DatabaseSync(db, { readOnly: true });
+    const project = local.prepare("SELECT v FROM kv WHERE k='project_id'");
+    const current = () => {
+      try {
+        const selected = statSync(db, { bigint: true });
+        return selected.dev === file.dev && selected.ino === file.ino && project.get()?.v === id;
+      } catch { return false; }
+    };
+    if (current()) return { id, current, close: () => local?.close() };
+  } catch { /* No migration or initialization on missing or inaccessible stores. */ }
+  local?.close();
+}
+
+export function matchesProject(db: string, info: Obj): boolean {
+  const binding = bindProject(db, info);
+  if (!binding) return false;
+  binding.close();
+  return true;
+}
 
 interface Pending {
   sent: boolean;
@@ -16,13 +47,14 @@ export class SuperissSocketClient {
   private ready = false;
   private closed = false;
   private boundProject?: string;
+  private binding?: ReturnType<typeof bindProject>;
   private daemonCaps?: Obj;
   private readonly db: string;
   private readonly timeoutMs: number;
   private readonly maxPending: number;
   private readonly pending = new Map<string, Pending>();
   constructor(private readonly path: string, db: string, options: { timeoutMs?: number; maxPending?: number } = {}) {
-    this.db = existsSync(db) ? realpathSync(db) : resolve(db);
+    this.db = resolve(db); // Recheck the selected path even when a symlink is retargeted.
     this.timeoutMs = this.number(options.timeoutMs ?? 15000, 310000);
     this.maxPending = this.number(options.maxPending ?? 64, 128);
   }
@@ -33,6 +65,7 @@ export class SuperissSocketClient {
   private disconnect(error: Error): void {
     const socket = this.socket;
     this.socket = undefined; this.ready = false;
+    this.binding?.close(); this.binding = undefined;
     socket?.destroy();
     for (const job of [...this.pending.values()]) job.finish(job.sent
       ? new SisError('transport_uncertain', `Acknowledgement unavailable; reconcile before retrying: ${error.message}`)
@@ -74,14 +107,15 @@ export class SuperissSocketClient {
           if (handshaking) {
             try {
               const info = object(reply.data), caps = object(info.capabilities);
-              if (reply.ok !== true || typeof info.db_path !== 'string' || realpathSync(info.db_path) !== this.db
-                || typeof info.project_id !== 'string' || !info.project_id || caps.protocol !== 2 || caps.proof_receipts !== true || buffer.length) {
+              if (reply.ok !== true || caps.protocol !== 2 || caps.proof_receipts !== true || buffer.length) {
                 throw new SisError('project_binding_mismatch', 'Socket database, project or protocol identity differs');
               }
               if (!runtimeCompatible(caps, VERSION)) throw new SisError('runtime_version_mismatch', `Expected Superiss ${VERSION} (or same-major daemon >= floor advertising operations), found ${String(caps.version ?? 'unknown')}`);
-              this.daemonCaps = caps;
               if (this.boundProject && this.boundProject !== info.project_id) throw new SisError('project_binding_mismatch', 'Project identity changed; explicit new client required');
-              this.boundProject = info.project_id;
+              this.binding = bindProject(this.db, info);
+              if (!this.binding) throw new SisError('project_binding_mismatch', 'Socket database or project identity differs');
+              this.boundProject = this.binding.id;
+              this.daemonCaps = caps;
               handshaking = false; this.ready = true; settled = true; clearTimeout(timer); resolve(socket);
             } catch (error) { failed(error instanceof Error ? error : Error(String(error))); }
             return;
@@ -125,6 +159,10 @@ export class SuperissSocketClient {
       void this.connect().then(socket => {
         if (this.pending.get(id) !== job) return;
         if (this.daemonCaps && !runtimeCompatible(this.daemonCaps, VERSION, String(input.cmd))) { job.finish(new SisError('runtime_version_mismatch', `Daemon ${String(this.daemonCaps.version)} does not offer ${String(input.cmd)}; upgrade the owned daemon explicitly`)); return; }
+        if (!this.binding?.current()) {
+          this.disconnect(new SisError('project_binding_mismatch', 'Database or project changed; explicit new client required'));
+          return;
+        }
         job.sent = true; socket.write(frame);
       }).catch(error => {
         if (this.pending.get(id) !== job) return;

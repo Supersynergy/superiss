@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { createServer } from 'node:net';
+import { StoreDatabase } from './store.ts';
 import { VERSION } from '../runtime.ts';
 import { Engine } from '../engine.ts';
 import type { Obj } from './util.ts';
@@ -185,7 +186,9 @@ test('native rpc bounds malformed, oversized and incomplete input without execut
 
 test('MCP socket backend reuses one identity-bound connection for successive tool calls', async () => {
   const root = mkdtempSync(join(tmpdir(), 'sis-mcp-reuse-')), db = join(root, 'tasks.db'), sock = join(root, 'server.sock');
-  writeFileSync(db, '');
+  const store = new StoreDatabase(db);
+  const project_id = store.get("SELECT v FROM kv WHERE k='project_id'")?.v;
+  store.close();
   let connections = 0, handshakes = 0;
   const server = createServer(socket => {
     connections++;
@@ -193,7 +196,7 @@ test('MCP socket backend reuses one identity-bound connection for successive too
       const req = JSON.parse(line) as Obj;
       if (req.cmd === 'context') handshakes++;
       const data = req.cmd === 'context'
-        ? { db_path: db, project_id: 'project-one', capabilities: { protocol: 2, proof_receipts: true, version: VERSION } }
+        ? { db_path: db, project_id, capabilities: { protocol: 2, proof_receipts: true, version: VERSION } }
         : { total: 0 };
       socket.write(JSON.stringify({ id: req.id ?? null, ok: true, data, ...(req.request_id ? { request_id: req.request_id } : {}) }) + '\n');
     });
